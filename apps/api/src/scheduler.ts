@@ -2,7 +2,8 @@ import { getAllDistinctWatchlistedTickers } from './watchlist.ts';
 import { runPipeline } from './pipeline.ts';
 import { getSupabaseClient } from './supabaseClient.ts';
 import { sendWatchlistSignalEmails } from './notifications.ts';
-import { isWeekend, nextWeekdayTimeAfter, wallClockPartsInZone, zonedWallClockToUtc } from './zonedTime.ts';
+import { reportSweep, type TickerOutcome } from './sweepHealth.ts';
+import { calendarDateInZone, isWeekend, nextWeekdayTimeAfter, wallClockPartsInZone, zonedWallClockToUtc } from './zonedTime.ts';
 
 /** Product decision, not deployment config: "7am ET" doesn't vary by
  * environment, so it's a constant here rather than an env var. */
@@ -39,8 +40,7 @@ async function claimTodayRun(): Promise<boolean> {
   const db = getSupabaseClient();
   if (!db) return true;
 
-  const today = wallClockPartsInZone(new Date(), WATCHLIST_TZ);
-  const runDate = `${today.year}-${String(today.month).padStart(2, '0')}-${String(today.day).padStart(2, '0')}`;
+  const runDate = calendarDateInZone(new Date(), WATCHLIST_TZ);
   try {
     const { error } = await db.from('scheduler_runs').insert({ run_date: runDate });
     // A unique-violation (23505) means today's row already exists — someone
@@ -80,17 +80,28 @@ export async function runDailyWatchlistJob(): Promise<boolean> {
     return false;
   }
 
+  const runDate = calendarDateInZone(new Date(), WATCHLIST_TZ);
+  const startedAt = new Date();
   const tickers = await getAllDistinctWatchlistedTickers();
   console.log(`[watchlist scheduler] starting daily sweep of ${tickers.length} ticker(s)`);
+  const outcomes: TickerOutcome[] = [];
   for (const ticker of tickers) {
     try {
       const result = await runPipeline(ticker, { force: true });
       console.log(`[watchlist scheduler] ${ticker}: ${result.ok ? 'ok' : `failed (${result.stage}/${result.reason})`}`);
+      outcomes.push(
+        result.ok
+          ? { ticker, ok: true }
+          : { ticker, ok: false, stage: result.stage, reason: result.reason, error: (result.errors[0] ?? '').slice(0, 200) },
+      );
     } catch (err) {
       console.error(`[watchlist scheduler] ${ticker}: threw`, err);
+      outcomes.push({ ticker, ok: false, stage: 'exception', reason: 'threw', error: (err instanceof Error ? err.message : String(err)).slice(0, 200) });
     }
   }
   console.log('[watchlist scheduler] daily sweep complete');
+  // Record the result and alert if most tickers failed (never throws).
+  await reportSweep(runDate, startedAt, outcomes);
   return true;
 }
 
@@ -105,7 +116,7 @@ export async function runDailyWatchlistJobAndNotify(): Promise<void> {
   const ran = await runDailyWatchlistJob();
   if (!ran) return;
   try {
-    await sendWatchlistSignalEmails();
+    await sendWatchlistSignalEmails(calendarDateInZone(new Date(), WATCHLIST_TZ));
   } catch (err) {
     console.error('[watchlist scheduler] email-alert sweep threw', err);
   }

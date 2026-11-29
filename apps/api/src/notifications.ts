@@ -8,11 +8,13 @@ import {
 } from '@stock-indicator-dailies/shared';
 
 import { getCachedReport } from './cache.ts';
-import { emailConfigProblem, sendEmail, sendEmailWithResult, type EmailAttachment } from './email.ts';
+import { emailConfigProblem, sendEmailWithResult, type EmailAttachment } from './email.ts';
+import { logNotification } from './notificationLog.ts';
 import { getUsersWithEmailOnSignal } from './notificationPrefs.ts';
 import { getSupabaseClient } from './supabaseClient.ts';
 import { getUserSignalStates, setUserSignalStates } from './userSignalState.ts';
 import { getWatchlist, type WatchlistRow } from './watchlist.ts';
+import { calendarDateInZone } from './zonedTime.ts';
 
 export interface SignalEvent {
   ticker: string;
@@ -164,7 +166,7 @@ function buildDigestEmail(
 /** The Supabase Auth email for `userId`, or null on any failure (a
  * missing/unreachable email just means that user's digest is silently
  * skipped this run, not a crash of the whole sweep). */
-async function getUserEmail(userId: string): Promise<string | null> {
+export async function getUserEmail(userId: string): Promise<string | null> {
   const db = getSupabaseClient();
   if (!db) return null;
 
@@ -234,7 +236,7 @@ async function evaluateWatchlist(
  * into or between BUY/SELL. Always persists the freshly-evaluated state,
  * whether or not anything fired, so tomorrow's comparison is against
  * today's real value rather than drifting stale. */
-async function checkAndNotifyUser(userId: string): Promise<void> {
+async function checkAndNotifyUser(userId: string, runDate: string): Promise<void> {
   const entries = await getWatchlist(userId);
   if (entries.length === 0) return;
 
@@ -244,18 +246,33 @@ async function checkAndNotifyUser(userId: string): Promise<void> {
   await setUserSignalStates(userId, currentStates);
 
   const transitions = detectSignalEvents(priorStates, currentStates);
-  if (transitions.length === 0) return;
-
-  const events: DigestEvent[] = transitions.map((t) => ({ ...t, ...currentReads.get(t.ticker)! }));
-
-  const email = await getUserEmail(userId);
-  if (!email) {
-    console.warn(`[notifications] user ${userId}: ${events.length} event(s) but no email on record; skipping`);
+  if (transitions.length === 0) {
+    await logNotification({ runDate, userId, kind: 'daily', outcome: 'no-events' });
     return;
   }
 
-  const sent = await sendEmail(buildDigestEmail(email, events));
-  console.log(`[notifications] user ${userId}: ${events.length} event(s), email ${sent ? 'sent' : 'failed'}`);
+  const events: DigestEvent[] = transitions.map((t) => ({ ...t, ...currentReads.get(t.ticker)! }));
+
+  const tickers = events.map((e) => e.ticker);
+  const email = await getUserEmail(userId);
+  if (!email) {
+    console.warn(`[notifications] user ${userId}: ${events.length} event(s) but no email on record; skipping`);
+    await logNotification({ runDate, userId, kind: 'daily', outcome: 'no-email', events: events.length, tickers });
+    return;
+  }
+
+  const configProblem = emailConfigProblem();
+  const result = await sendEmailWithResult(buildDigestEmail(email, events));
+  console.log(`[notifications] user ${userId}: ${events.length} event(s), email ${result.ok ? 'sent' : 'failed'}`);
+  await logNotification({
+    runDate,
+    userId,
+    kind: 'daily',
+    outcome: result.ok ? 'sent' : configProblem ? 'not-configured' : 'failed',
+    events: events.length,
+    tickers,
+    error: result.ok ? null : result.reason,
+  });
 }
 
 /**
@@ -266,14 +283,14 @@ async function checkAndNotifyUser(userId: string): Promise<void> {
  * per-user-isolated: one user's failure (no email on record, a Resend
  * hiccup) must never block evaluating the rest.
  */
-export async function sendWatchlistSignalEmails(): Promise<void> {
+export async function sendWatchlistSignalEmails(runDate: string = calendarDateInZone(new Date(), 'America/New_York')): Promise<void> {
   const userIds = await getUsersWithEmailOnSignal();
   if (userIds.length === 0) return;
 
   console.log(`[notifications] checking ${userIds.length} user(s) with email alerts enabled`);
   for (const userId of userIds) {
     try {
-      await checkAndNotifyUser(userId);
+      await checkAndNotifyUser(userId, runDate);
     } catch (err) {
       console.error(`[notifications] user ${userId}: threw`, err);
     }
@@ -303,10 +320,16 @@ function maskEmail(email: string): string {
  */
 export async function sendTestDigest(userId: string): Promise<TestDigestResult> {
   const configProblem = emailConfigProblem();
-  if (configProblem) return { ok: false, reason: configProblem };
+  if (configProblem) {
+    await logNotification({ runDate: null, userId, kind: 'test', outcome: 'not-configured', error: configProblem });
+    return { ok: false, reason: configProblem };
+  }
 
   const email = await getUserEmail(userId);
-  if (!email) return { ok: false, reason: 'No email address is on record for your account.' };
+  if (!email) {
+    await logNotification({ runDate: null, userId, kind: 'test', outcome: 'no-email' });
+    return { ok: false, reason: 'No email address is on record for your account.' };
+  }
 
   const entries = await getWatchlist(userId);
   const { currentStates, currentReads } = await evaluateWatchlist(entries);
@@ -327,6 +350,15 @@ export async function sendTestDigest(userId: string): Promise<TestDigestResult> 
         };
 
   const result = await sendEmailWithResult(message);
+  await logNotification({
+    runDate: null,
+    userId,
+    kind: 'test',
+    outcome: result.ok ? 'sent' : 'failed',
+    events: events.length,
+    tickers: events.map((e) => e.ticker),
+    error: result.ok ? null : result.reason,
+  });
   if (!result.ok) return { ok: false, reason: result.reason };
   const note = entries.length > 0 && currentStates.size < entries.length
     ? `${entries.length - currentStates.size} ticker(s) had no fresh report today and were skipped.`
