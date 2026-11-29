@@ -9,6 +9,7 @@ import {
   fetchWatchlist,
   removeTicker,
   reorderWatchlist,
+  sendTestDigest,
   setNotificationPrefs,
   updateWatchlistSettings,
 } from '@/lib/watchlistApi';
@@ -46,6 +47,8 @@ export default function ManageWatchlistPage() {
   const [emailOnSignal, setEmailOnSignalState] = useState<boolean | null>(null);
   const [savingNotif, setSavingNotif] = useState(false);
   const [notifError, setNotifError] = useState<string | null>(null);
+  const [sendingTest, setSendingTest] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   // Keyed on the user id, not the `session` object itself; see the longer
   // comment on the equivalent effect in watchlist/[ticker]/page.tsx. Here the
@@ -73,6 +76,20 @@ export default function ManageWatchlistPage() {
     setSavingNotif(false);
     if (res.ok) setEmailOnSignalState(res.emailOnSignal);
     else setNotifError(res.reason);
+  }
+
+  async function handleSendTestDigest() {
+    if (!session) return;
+    setSendingTest(true);
+    setTestResult(null);
+    const res = await sendTestDigest(session.access_token);
+    setSendingTest(false);
+    if (res.ok) {
+      const what = res.tickers.length > 0 ? `${res.tickers.join(', ')}` : 'no tickers are currently BUY or SELL';
+      setTestResult({ ok: true, message: `Test email sent to ${res.sentTo} (${what}).${res.note ? ` ${res.note}` : ''}` });
+    } else {
+      setTestResult({ ok: false, message: res.reason });
+    }
   }
 
   async function handleAdd(e: React.FormEvent) {
@@ -261,6 +278,24 @@ export default function ManageWatchlistPage() {
             <p>{notifError}</p>
           </div>
         )}
+        <div style={{ marginBottom: 20 }}>
+          <button type="button" className="settings-toggle" onClick={handleSendTestDigest} disabled={sendingTest}>
+            {sendingTest ? 'Sending…' : 'Send me a test email now'}
+          </button>
+          <div className="settings-group-hint" style={{ marginTop: 6 }}>
+            Emails you a digest of whatever is BUY or SELL right now, to check that sending works. It
+            doesn&apos;t change what your next real alert is based on.
+          </div>
+          {testResult && (
+            testResult.ok ? (
+              <div className="settings-group-hint" style={{ marginTop: 6, color: 'var(--buy)' }}>{testResult.message}</div>
+            ) : (
+              <div className="error-card" style={{ marginTop: 8, padding: '10px 12px' }}>
+                <p>{testResult.message}</p>
+              </div>
+            )
+          )}
+        </div>
 
         <form onSubmit={handleAdd} style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
           <input

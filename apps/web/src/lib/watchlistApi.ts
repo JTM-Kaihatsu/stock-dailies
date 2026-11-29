@@ -2,6 +2,7 @@ import type {
   DayRangeResponse,
   LotMutationResponse,
   WatchlistMutationResponse,
+  TestDigestResponse,
   WatchlistNotificationResponse,
   WatchlistRefreshResponse,
   WatchlistReportResponse,
@@ -177,6 +178,21 @@ export async function setNotificationPrefs(accessToken: string, emailOnSignal: b
     body: JSON.stringify({ emailOnSignal }),
   });
   return res.json();
+}
+
+/** Emails the signed-in user a test digest of the watchlist's current
+ * BUY/SELL tickers (see sendTestDigest in apps/api/src/notifications.ts);
+ * the failure reason says exactly what's wrong when sending isn't set up. */
+export async function sendTestDigest(accessToken: string): Promise<TestDigestResponse> {
+  try {
+    const res = await fetch(apiUrl('/api/watchlist/notifications/test'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    return await res.json();
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : 'Network error' };
+  }
 }
 
 /** Persists a drag-reordered watchlist: `tickers` is the full desired
