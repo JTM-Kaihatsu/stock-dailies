@@ -8,11 +8,11 @@ import {
 } from '@stock-indicator-dailies/shared';
 
 import { getCachedReport } from './cache.ts';
-import { sendEmail, type EmailAttachment } from './email.ts';
+import { emailConfigProblem, sendEmail, sendEmailWithResult, type EmailAttachment } from './email.ts';
 import { getUsersWithEmailOnSignal } from './notificationPrefs.ts';
 import { getSupabaseClient } from './supabaseClient.ts';
 import { getUserSignalStates, setUserSignalStates } from './userSignalState.ts';
-import { getWatchlist } from './watchlist.ts';
+import { getWatchlist, type WatchlistRow } from './watchlist.ts';
 
 export interface SignalEvent {
   ticker: string;
@@ -87,6 +87,7 @@ const INDICATOR_LABELS: Record<IndicatorKey, string> = {
 function buildDigestEmail(
   to: string,
   events: DigestEvent[],
+  options: { test?: boolean } = {},
 ): { to: string; subject: string; html: string; text: string; headers?: Record<string, string>; attachments: EmailAttachment[] } {
   const buys = events.filter((e) => e.to === 'BUY');
   const sells = events.filter((e) => e.to === 'SELL');
@@ -94,7 +95,7 @@ function buildDigestEmail(
     buys.length > 0 ? `${buys.length} BUY` : null,
     sells.length > 0 ? `${sells.length} SELL` : null,
   ].filter((p): p is string => p !== null);
-  const subject = `Stock Analysis Dailies: ${subjectParts.join(', ')} signal${events.length > 1 ? 's' : ''}`;
+  const subject = `${options.test ? '[TEST] ' : ''}Stock Analysis Dailies: ${subjectParts.join(', ')} signal${events.length > 1 ? 's' : ''}`;
 
   const htmlBlock = (e: DigestEvent) => {
     const url = tickerUrl(e.ticker);
@@ -124,14 +125,19 @@ function buildDigestEmail(
     return [`- ${e.ticker}: ${changeLabel(e)}${conflictNote}`, ...rationaleLines, '    (chart image attached)'].join('\n');
   };
 
+  const testNoteHtml = options.test
+    ? '<p style="background:#fff8e1;border:1px solid #f0d78c;padding:8px 10px;font-size:13px">This is a test digest built from your watchlist\'s current signals. Nothing was recorded as sent, so your next real alert is unaffected.</p>'
+    : '';
   const html = `
-    <p>Your watchlist has ${events.length} new signal${events.length > 1 ? 's' : ''}:</p>
+    ${testNoteHtml}
+    <p>Your watchlist has ${events.length} ${options.test ? 'current' : 'new'} signal${events.length > 1 ? 's' : ''}:</p>
     ${events.map(htmlBlock).join('')}
     <p style="color:#888;font-size:12px">Not financial advice. A data-acquisition and reporting tool; every decision is yours to make.</p>
   `.trim();
 
   const text = [
-    `Your watchlist has ${events.length} new signal${events.length > 1 ? 's' : ''}:`,
+    ...(options.test ? ['[TEST] Built from your watchlist\'s current signals; nothing was recorded as sent.', ''] : []),
+    `Your watchlist has ${events.length} ${options.test ? 'current' : 'new'} signal${events.length > 1 ? 's' : ''}:`,
     ...events.map(textBlock),
     '',
     'Not financial advice. A data-acquisition and reporting tool; every decision is yours to make.',
@@ -171,34 +177,33 @@ async function getUserEmail(userId: string): Promise<string | null> {
   }
 }
 
-/** Evaluates one user's whole watchlist (their own sensitivity settings
- * applied, same value their dashboard shows) against what was last on
- * record, and emails a single consolidated digest if anything transitioned
- * into or between BUY/SELL. Always persists the freshly-evaluated state,
- * whether or not anything fired, so tomorrow's comparison is against
- * today's real value rather than drifting stale. */
-async function checkAndNotifyUser(userId: string): Promise<void> {
-  const entries = await getWatchlist(userId);
-  if (entries.length === 0) return;
+type CurrentRead = {
+  computed: Signal | null;
+  ai: Signal;
+  readings: Array<{ indicator: IndicatorKey; rationale: string }>;
+  image: ChartImage;
+};
 
-  const priorStates = await getUserSignalStates(userId);
+/** Evaluates each watchlist entry against today's cached report, with that
+ * user's own per-ticker settings applied (same values their dashboard
+ * shows). Fresh-only (not the stale-tolerant getCachedReportDetail): the
+ * sweep that precedes a real run just force-refreshed every watchlisted
+ * ticker, so a miss here means that specific capture failed today. Skip it
+ * rather than notify off yesterday's (or no) data; it's re-evaluated
+ * naturally on the next successful capture. Pure read: shared by the real
+ * daily check and the test digest, which must not touch stored state. */
+async function evaluateWatchlist(
+  entries: WatchlistRow[],
+): Promise<{ currentStates: Map<string, Signal>; currentReads: Map<string, CurrentRead> }> {
   const currentStates = new Map<string, Signal>();
   // The individual reads behind each ticker's overall, kept only for the
-  // duration of this run (not persisted: user_signal_state only needs the
+  // duration of a run (not persisted: user_signal_state only needs the
   // resolved overall for tomorrow's comparison), so a firing event can
   // report whether computed and AI actually agreed, and carry the AI's own
   // rationale + chart image into the digest.
-  const currentReads = new Map<
-    string,
-    { computed: Signal | null; ai: Signal; readings: Array<{ indicator: IndicatorKey; rationale: string }>; image: ChartImage }
-  >();
+  const currentReads = new Map<string, CurrentRead>();
 
   for (const entry of entries) {
-    // Fresh-only (not the stale-tolerant getCachedReportDetail): the sweep
-    // that precedes this just force-refreshed every watchlisted ticker, so
-    // a miss here means that specific capture failed today. Skip it rather
-    // than notify off yesterday's (or no) data; it's re-evaluated
-    // naturally on the next successful capture.
     const cached = await getCachedReport(entry.ticker);
     if (!cached) continue;
 
@@ -219,6 +224,22 @@ async function checkAndNotifyUser(userId: string): Promise<void> {
     });
     currentReads.set(entry.ticker, { computed, ai, readings, image: report.image });
   }
+
+  return { currentStates, currentReads };
+}
+
+/** Evaluates one user's whole watchlist (their own sensitivity settings
+ * applied, same value their dashboard shows) against what was last on
+ * record, and emails a single consolidated digest if anything transitioned
+ * into or between BUY/SELL. Always persists the freshly-evaluated state,
+ * whether or not anything fired, so tomorrow's comparison is against
+ * today's real value rather than drifting stale. */
+async function checkAndNotifyUser(userId: string): Promise<void> {
+  const entries = await getWatchlist(userId);
+  if (entries.length === 0) return;
+
+  const priorStates = await getUserSignalStates(userId);
+  const { currentStates, currentReads } = await evaluateWatchlist(entries);
 
   await setUserSignalStates(userId, currentStates);
 
@@ -257,4 +278,58 @@ export async function sendWatchlistSignalEmails(): Promise<void> {
       console.error(`[notifications] user ${userId}: threw`, err);
     }
   }
+}
+
+export type TestDigestResult =
+  | { ok: true; tickers: string[]; sentTo: string; note: string | null }
+  | { ok: false; reason: string };
+
+/** First letters of the local part only, e.g. "tak***@gmail.com". */
+function maskEmail(email: string): string {
+  const [local = '', domain = ''] = email.split('@');
+  return `${local.slice(0, 3)}***@${domain}`;
+}
+
+/**
+ * "Send me a test digest now": emails `userId` the watchlist's CURRENT
+ * BUY/SELL tickers, built from today's cached reports with their own
+ * settings, exactly as the real digest would render them (flagged [TEST]).
+ * Unlike the daily check it ignores what was previously recorded, never
+ * writes user_signal_state, and reports precisely why on failure (missing
+ * server configuration, no email on the account, Resend's own error), since
+ * the whole point is verifying the production setup end to end without
+ * waiting for the next real signal change. With nothing currently BUY/SELL
+ * it still sends a short test message, so configuration is still proven.
+ */
+export async function sendTestDigest(userId: string): Promise<TestDigestResult> {
+  const configProblem = emailConfigProblem();
+  if (configProblem) return { ok: false, reason: configProblem };
+
+  const email = await getUserEmail(userId);
+  if (!email) return { ok: false, reason: 'No email address is on record for your account.' };
+
+  const entries = await getWatchlist(userId);
+  const { currentStates, currentReads } = await evaluateWatchlist(entries);
+  const events: DigestEvent[] = [...currentStates]
+    .filter((entry): entry is [string, 'BUY' | 'SELL'] => entry[1] === 'BUY' || entry[1] === 'SELL')
+    .map(([ticker, to]) => ({ ticker, from: null, to, ...currentReads.get(ticker)! }))
+    .sort((a, b) => a.ticker.localeCompare(b.ticker));
+
+  const message =
+    events.length > 0
+      ? buildDigestEmail(email, events, { test: true })
+      : {
+          to: email,
+          subject: '[TEST] Stock Analysis Dailies: no BUY or SELL signals right now',
+          html: '<p>This is a test email. None of your watchlist tickers is currently BUY or SELL, so there is nothing to list, but sending works.</p>',
+          text: 'This is a test email. None of your watchlist tickers is currently BUY or SELL, so there is nothing to list, but sending works.',
+          attachments: [],
+        };
+
+  const result = await sendEmailWithResult(message);
+  if (!result.ok) return { ok: false, reason: result.reason };
+  const note = entries.length > 0 && currentStates.size < entries.length
+    ? `${entries.length - currentStates.size} ticker(s) had no fresh report today and were skipped.`
+    : null;
+  return { ok: true, tickers: events.map((e) => e.ticker), sentTo: maskEmail(email), note };
 }

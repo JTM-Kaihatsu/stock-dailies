@@ -26,6 +26,7 @@ import { requireAuth } from '../authMiddleware.ts';
 import { runDailyWatchlistJobAndNotify } from '../scheduler.ts';
 import { getLastChangedMap } from '../signalHistory.ts';
 import { getEmailOnSignal, setEmailOnSignal } from '../notificationPrefs.ts';
+import { sendTestDigest } from '../notifications.ts';
 import {
   computeLedger,
   computePositionRisk,
@@ -315,6 +316,24 @@ watchlistRoute.patch('/watchlist/notifications', requireAuth, async (c) => {
 
   await setEmailOnSignal(userId, body.emailOnSignal);
   return c.json({ ok: true, emailOnSignal: body.emailOnSignal });
+});
+
+// Per-user repeat-click guard for the test digest (process-local, like the
+// pipeline's own cooldown maps): it sends a real email with chart images.
+const TEST_DIGEST_COOLDOWN_MS = 60_000;
+const lastTestDigestAt = new Map<string, number>();
+
+watchlistRoute.post('/watchlist/notifications/test', requireAuth, async (c) => {
+  const userId = c.get('userId');
+  const last = lastTestDigestAt.get(userId);
+  if (last !== undefined && Date.now() - last < TEST_DIGEST_COOLDOWN_MS) {
+    const seconds = Math.ceil((TEST_DIGEST_COOLDOWN_MS - (Date.now() - last)) / 1000);
+    return c.json({ ok: false, reason: `A test email was just sent; try again in ${seconds}s.` }, 429);
+  }
+  lastTestDigestAt.set(userId, Date.now());
+
+  const result = await sendTestDigest(userId);
+  return c.json(result, result.ok ? 200 : 502);
 });
 
 watchlistRoute.patch('/watchlist/:ticker', requireAuth, async (c) => {

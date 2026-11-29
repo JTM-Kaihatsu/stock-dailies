@@ -134,6 +134,11 @@ export type WatchlistNotificationResponse =
   | { ok: true; emailOnSignal: boolean }
   | { ok: false; reason: string };
 
+/** Result of "send me a test digest now". `sentTo` is masked server-side. */
+export type TestDigestResponse =
+  | { ok: true; tickers: string[]; sentTo: string; note: string | null }
+  | { ok: false; reason: string };
+
 export type LotMutationResponse =
   | { ok: true; lots: PositionLot[]; ledgerRows: LedgerRow[] }
   | { ok: false; reason: string };

@@ -35,17 +35,37 @@ export interface EmailMessage {
   attachments?: EmailAttachment[];
 }
 
+/** Names which of the two required settings are missing on this server, or
+ * null when sending is configured. Never reveals a value. Lets a caller (the
+ * "send me a test digest" action) say exactly what's wrong, where a real
+ * sweep only logs a warning nobody sees. */
+export function emailConfigProblem(): string | null {
+  const missing = [
+    !process.env.RESEND_API_KEY ? 'RESEND_API_KEY' : null,
+    !process.env.NOTIFICATION_EMAIL_FROM ? 'NOTIFICATION_EMAIL_FROM' : null,
+  ].filter((v): v is string => v !== null);
+  return missing.length > 0 ? `Email isn't configured on the server: ${missing.join(' and ')} not set.` : null;
+}
+
+export type SendEmailResult = { ok: true } | { ok: false; reason: string };
+
 /** Sends one email. `false` (not a throw) on any failure: misconfiguration,
  * a Resend-side error, or a network blip; so a caller sweeping many users
  * can log and move on to the next one rather than losing the whole run
  * over one bad send. Logs loudly either way, the same "best-effort but
  * never silent" posture cache.ts's cacheReport established. */
 export async function sendEmail(message: EmailMessage): Promise<boolean> {
+  return (await sendEmailWithResult(message)).ok;
+}
+
+/** Same as sendEmail, but says why it failed (Resend's own error text, or
+ * the missing configuration) instead of collapsing to a boolean. */
+export async function sendEmailWithResult(message: EmailMessage): Promise<SendEmailResult> {
   const apiKey = process.env.RESEND_API_KEY;
   const from = process.env.NOTIFICATION_EMAIL_FROM;
   if (!apiKey || !from) {
     console.warn('[email] RESEND_API_KEY / NOTIFICATION_EMAIL_FROM not configured; skipping send to', message.to);
-    return false;
+    return { ok: false, reason: emailConfigProblem() ?? 'Email is not configured.' };
   }
 
   try {
@@ -70,12 +90,13 @@ export async function sendEmail(message: EmailMessage): Promise<boolean> {
       }),
     });
     if (!res.ok) {
-      console.error(`[email] send to ${message.to} failed: ${res.status} ${await res.text().catch(() => '')}`);
-      return false;
+      const detail = await res.text().catch(() => '');
+      console.error(`[email] send to ${message.to} failed: ${res.status} ${detail}`);
+      return { ok: false, reason: `Resend rejected the send (HTTP ${res.status}): ${detail.slice(0, 300)}` };
     }
-    return true;
+    return { ok: true };
   } catch (err) {
     console.error(`[email] send to ${message.to} threw`, err);
-    return false;
+    return { ok: false, reason: `Could not reach Resend: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
