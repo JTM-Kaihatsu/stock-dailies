@@ -103,3 +103,12 @@ export function nextWeekdayTimeAfter(now: Date, hour: number, minute: number, ti
   }
   throw new Error('nextWeekdayTimeAfter: failed to converge on a weekday within 7 days; this indicates a bug');
 }
+
+/** The calendar date (YYYY-MM-DD) it currently is in `timeZone`. The key the
+ * daily sweep's bookkeeping (scheduler_runs, sweep_results, notification_log)
+ * uses, so a sweep that finishes just past midnight UTC is still recorded
+ * against the New York day it belongs to. */
+export function calendarDateInZone(date: Date, timeZone: string): string {
+  const p = wallClockPartsInZone(date, timeZone);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+}
